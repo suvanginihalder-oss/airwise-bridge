@@ -49,3 +49,13 @@ Accessible Outputs (WCAG 2.1/2.2 AA, Read Plan Aloud, Civic Smoke-Report Draft)
 1. **Open-Meteo CAMS Grid Limitations**: Air quality readings come from the Open-Meteo Air Quality API (CAMS ENSEMBLE ~11 km atmospheric model grid), not hyper-local ground-station monitors. The UI discloses this clearly with the attribution: *"Air quality data by Open-Meteo.com, CAMS ENSEMBLE data provider"*.
 2. **Free-Tier Gemini Fallback Behavior**: If `GEMINI_API_KEY` is missing, rate-limited (HTTP 429), or unavailable, `api/bridge-parse.ts` and `api/generate-plan.ts` automatically fall back to deterministic keyword/rule engines so the app remains 100% functional.
 3. **Non-Medical General Guidance Boundary**: All routines, mask notes, and GRAP advisories are strictly general environmental/civic guidance—never medical diagnosis or medication advice—and display *"General guidance, not medical advice."*
+
+
+## 5. Run & Verify Locally
+
+npm install
+cp .env.example .env   
+npm run lint
+npx tsc --noEmit
+npm run test:coverage
+npm run build
