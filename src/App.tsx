@@ -1,27 +1,12 @@
-import React, {
-  useState,
-  useEffect,
-  useCallback,
-  useMemo,
-  useRef,
-  lazy,
-  Suspense,
-} from "react";
+import React, { useState, useMemo, useRef, lazy, Suspense } from "react";
 import { Wind, Info, Sparkles, RefreshCw } from "lucide-react";
-import type {
-  AirQualityData,
-  HouseholdProfile,
-  PersonalizedPlan,
-} from "./types/index.js";
+import type { HouseholdProfile } from "./types/index.js";
 import { analyzeTimeWindows } from "./lib/timeWindow.js";
 import { generateBaselineAdvice } from "./lib/baselineAdvice.js";
-import {
-  loadHouseholdProfile,
-  saveHouseholdProfile,
-  decodeProfileShareUrl,
-} from "./lib/storage.js";
-import { generateDeterministicPlanFallback } from "./lib/ai/geminiAdapter.js";
-import { buildFallbackAirQuality } from "./lib/fallbackAirQuality.js";
+import { evaluateGrapRules } from "./lib/grapRules.js";
+import { buildCivicReportDraft } from "./lib/civicReport.js";
+import type { ParsedBridgeSignals } from "./schemas/bridge.js";
+import { useAirWiseSession } from "./hooks/useAirWiseSession.js";
 
 import { AlertBanner } from "./components/AlertBanner.js";
 import { AQIGauge } from "./components/AQIGauge.js";
@@ -33,9 +18,10 @@ import { BaselineProtocolsCard } from "./components/BaselineProtocolsCard.js";
 import { BridgeInputPanel } from "./components/BridgeInputPanel.js";
 import { GrapRoutineCard } from "./components/GrapRoutineCard.js";
 import { CivicReportModal } from "./components/CivicReportModal.js";
-import { evaluateGrapRules } from "./lib/grapRules.js";
-import { buildCivicReportDraft } from "./lib/civicReport.js";
-import type { ParsedBridgeSignals } from "./schemas/bridge.js";
+import { ErrorBoundary } from "./components/ErrorBoundary.js";
+
+const DEFAULT_FALLBACK_AQI = 250;
+const DEFAULT_FALLBACK_BAND = "Poor" as const;
 
 const MyPlanView = lazy(() =>
   import("./components/MyPlanView.js").then((m) => ({ default: m.MyPlanView })),
@@ -50,149 +36,48 @@ const ProfileFormModal = lazy(() =>
 );
 
 export function App() {
-  const [profile, setProfile] = useState<HouseholdProfile>(() => {
-    if (typeof window !== "undefined") {
-      const urlParams = new URLSearchParams(window.location.search);
-      const shareParam = urlParams.get("share");
-      if (shareParam) {
-        const decoded = decodeProfileShareUrl(shareParam);
-        if (decoded) return decoded;
-      }
-    }
-    return loadHouseholdProfile();
-  });
-
   const [activeTab, setActiveTab] = useState<"dashboard" | "plan">("dashboard");
-  const [bridgeSignals, setBridgeSignals] = useState<ParsedBridgeSignals | null>(null);
+  const [bridgeSignals, setBridgeSignals] =
+    useState<ParsedBridgeSignals | null>(null);
   const [showCivicModal, setShowCivicModal] = useState(false);
-  const [searchInput, setSearchInput] = useState(profile.city);
-  const [aqData, setAqData] = useState<AirQualityData | null>(null);
-  const [plan, setPlan] = useState<PersonalizedPlan | null>(null);
-  const [loadingAq, setLoadingAq] = useState(false);
-  const [loadingPlan, setLoadingPlan] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
-  const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [selectedRegion, setSelectedRegion] = useState<string>("All");
 
-  const cityCache = useMemo(() => new Map<string, AirQualityData>(), []);
-  const loadedCityRef = useRef<string | null>(null);
   const dashboardTabRef = useRef<HTMLButtonElement>(null);
   const planTabRef = useRef<HTMLButtonElement>(null);
 
-  const fetchAirQuality = useCallback(
-    async (targetCity: string) => {
-      const key = targetCity.trim().toLowerCase();
-      const cached = cityCache.get(key);
-      if (cached) {
-        loadedCityRef.current = key;
-        setAqData(cached);
-        return cached;
-      }
-
-      setLoadingAq(true);
-      setErrorNotice(null);
-
-      try {
-        const res = await fetch(
-          `/api/air-quality?city=${encodeURIComponent(targetCity)}`,
-        );
-        if (!res.ok) {
-          const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error || `HTTP error ${res.status}`);
-        }
-        const data: AirQualityData = await res.json();
-        cityCache.set(key, data);
-        loadedCityRef.current = key;
-        setAqData(data);
-        return data;
-      } catch (err: unknown) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : "Failed to fetch live air quality";
-        setErrorNotice(`Data Notice: ${msg}. Showing verified CPCB baseline data.`);
-
-        const mockAq = buildFallbackAirQuality(targetCity);
-        loadedCityRef.current = key;
-        setAqData(mockAq);
-        return mockAq;
-      } finally {
-        setLoadingAq(false);
-      }
-    },
-    [cityCache],
-  );
-
-  const fetchPlan = useCallback(
-    async (curProfile: HouseholdProfile, curAq: AirQualityData) => {
-      setLoadingPlan(true);
-      try {
-        const res = await fetch("/api/generate-plan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            profile: curProfile,
-            aqi: curAq.aqi.aqi,
-            band: curAq.aqi.band,
-            pm25: curAq.current.pm2_5,
-          }),
-        });
-
-        if (!res.ok) {
-          throw new Error(`Plan API error: ${res.status}`);
-        }
-
-        const data: PersonalizedPlan = await res.json();
-        setPlan(data);
-      } catch {
-        const fallback = generateDeterministicPlanFallback(
-          curProfile.city,
-          curAq.aqi.band,
-          curProfile.members,
-          curProfile.commuteMode,
-          curProfile.commuteDistanceKm,
-        );
-        setPlan(fallback);
-      } finally {
-        setLoadingPlan(false);
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    void fetchAirQuality(profile.city);
-  }, [profile.city, fetchAirQuality]);
-
-  useEffect(() => {
-    const cityKey = profile.city.trim().toLowerCase();
-    if (
-      activeTab === "plan" &&
-      !plan &&
-      aqData &&
-      loadedCityRef.current === cityKey
-    ) {
-      void fetchPlan(profile, aqData);
-    }
-  }, [activeTab, plan, aqData, fetchPlan, profile]);
-
-  const handleCitySelect = (cityName: string) => {
-    const clean = cityName.trim();
-    if (!clean) return;
-    setSearchInput(clean);
-    const updated = { ...profile, city: clean };
-    setProfile(updated);
-    saveHouseholdProfile(updated);
-    setPlan(null);
-  };
+  const {
+    profile,
+    searchInput,
+    setSearchInput,
+    aqData,
+    plan,
+    loadingAq,
+    loadingPlan,
+    errorNotice,
+    selectCity,
+    updateProfile,
+    regeneratePlan,
+  } = useAirWiseSession(activeTab);
 
   const handleSaveProfile = (updated: HouseholdProfile) => {
-    setProfile(updated);
-    setSearchInput(updated.city);
-    saveHouseholdProfile(updated);
-    setPlan(null);
+    updateProfile(updated);
     setActiveTab("plan");
+  };
+
+  const handleBridgeResolved = ({
+    signals,
+  }: {
+    signals: ParsedBridgeSignals;
+  }) => {
+    setBridgeSignals(signals);
+    if (
+      signals.cityGuess &&
+      signals.cityGuess.toLowerCase() !== profile.city.toLowerCase()
+    ) {
+      selectCity(signals.cityGuess);
+    }
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent) => {
@@ -211,9 +96,30 @@ export function App() {
     () => analyzeTimeWindows(aqData?.hourly || []),
     [aqData?.hourly],
   );
+
   const baselineAdvice = useMemo(
-    () => generateBaselineAdvice(aqData?.aqi.band || "Poor", profile),
+    () => generateBaselineAdvice(aqData?.aqi.band || DEFAULT_FALLBACK_BAND, profile),
     [aqData?.aqi.band, profile],
+  );
+
+  const grapEvaluation = useMemo(
+    () =>
+      aqData
+        ? evaluateGrapRules(
+            aqData.aqi.aqi,
+            aqData.aqi.band,
+            bridgeSignals ?? undefined,
+          )
+        : null,
+    [aqData, bridgeSignals],
+  );
+
+  const civicDraft = useMemo(
+    () =>
+      aqData && bridgeSignals
+        ? buildCivicReportDraft(bridgeSignals, aqData)
+        : null,
+    [aqData, bridgeSignals],
   );
 
   return (
@@ -236,7 +142,7 @@ export function App() {
       <AppHeader
         searchInput={searchInput}
         onSearchInputChange={setSearchInput}
-        onCitySubmit={handleCitySelect}
+        onCitySubmit={selectCity}
         loadingAq={loadingAq}
         onOpenProfile={() => setIsProfileModalOpen(true)}
         onOpenChat={() => setIsChatOpen(true)}
@@ -263,7 +169,7 @@ export function App() {
           selectedRegion={selectedRegion}
           onSelectRegion={setSelectedRegion}
           activeCity={profile.city}
-          onSelectCity={handleCitySelect}
+          onSelectCity={selectCity}
         />
 
         <div
@@ -323,41 +229,23 @@ export function App() {
           aria-labelledby="tab-dashboard"
           hidden={activeTab !== "dashboard"}
         >
-          {aqData ? (
+          {aqData && grapEvaluation ? (
             <div>
-              <BridgeInputPanel
-                onBridgeResolved={({ signals }) => {
-                  setBridgeSignals(signals);
-                  if (
-                    signals.cityGuess &&
-                    signals.cityGuess.toLowerCase() !== profile.city.toLowerCase()
-                  ) {
-                    const updated = { ...profile, city: signals.cityGuess };
-                    setProfile(updated);
-                    saveHouseholdProfile(updated);
-                    void fetchAirQuality(signals.cityGuess);
-                  }
-                }}
-              />
+              <BridgeInputPanel onBridgeResolved={handleBridgeResolved} />
               <AQIGauge data={aqData} />
               <GrapRoutineCard
-                grap={evaluateGrapRules(aqData.aqi.aqi, aqData.aqi.band, bridgeSignals ?? undefined)}
+                grap={grapEvaluation}
                 city={aqData.city}
                 aqi={aqData.aqi.aqi}
-                civicDraft={
-                  bridgeSignals ? buildCivicReportDraft(bridgeSignals, aqData) : null
-                }
+                civicDraft={civicDraft}
                 onOpenCivicModal={() => setShowCivicModal(true)}
               />
-              {showCivicModal && bridgeSignals && (() => {
-                const draft = buildCivicReportDraft(bridgeSignals, aqData);
-                return draft ? (
-                  <CivicReportModal
-                    draft={draft}
-                    onClose={() => setShowCivicModal(false)}
-                  />
-                ) : null;
-              })()}
+              {showCivicModal && civicDraft && (
+                <CivicReportModal
+                  draft={civicDraft}
+                  onClose={() => setShowCivicModal(false)}
+                />
+              )}
               <PollutantCards pollutants={aqData.current} />
               <ForecastChart
                 hourly={aqData.hourly}
@@ -387,20 +275,22 @@ export function App() {
           hidden={activeTab !== "plan"}
         >
           {plan ? (
-            <Suspense
-              fallback={
-                <div className="p-12 text-center text-slate-500">
-                  Loading plan view...
-                </div>
-              }
-            >
-              <MyPlanView
-                plan={plan}
-                profile={profile}
-                onRegenerate={() => aqData && fetchPlan(profile, aqData)}
-                isLoading={loadingPlan}
-              />
-            </Suspense>
+            <ErrorBoundary fallbackTitle="Unable to display your personalized plan.">
+              <Suspense
+                fallback={
+                  <div className="p-12 text-center text-slate-500">
+                    Loading plan view...
+                  </div>
+                }
+              >
+                <MyPlanView
+                  plan={plan}
+                  profile={profile}
+                  onRegenerate={regeneratePlan}
+                  isLoading={loadingPlan}
+                />
+              </Suspense>
+            </ErrorBoundary>
           ) : (
             <div className="p-12 text-center text-slate-500">
               <RefreshCw
@@ -417,8 +307,7 @@ export function App() {
         <div className="max-w-6xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4 text-xs text-slate-500">
           <div>
             <p className="font-semibold text-slate-700">
-              AirWise • Urban Air Quality Assistant for PromptWars Virtual
-              Challenge 06
+              AirWise Bridge • Built for PromptWars x Hoollow 1.0
             </p>
             <p className="mt-1">
               Required Attribution:{" "}
@@ -452,30 +341,35 @@ export function App() {
         </div>
       </footer>
 
-      <Suspense fallback={null}>
-        {isChatOpen && (
-          <ChatDrawer
-            isOpen={isChatOpen}
-            onClose={() => setIsChatOpen(false)}
-            city={aqData?.city || profile.city}
-            aqi={aqData?.aqi.aqi || 250}
-            band={aqData?.aqi.band || "Poor"}
-            members={profile.members}
-          />
-        )}
-      </Suspense>
+      <ErrorBoundary fallbackTitle="Unable to load assistant drawer.">
+        <Suspense fallback={null}>
+          {isChatOpen && (
+            <ChatDrawer
+              isOpen={isChatOpen}
+              onClose={() => setIsChatOpen(false)}
+              city={aqData?.city || profile.city}
+              aqi={aqData?.aqi.aqi ?? DEFAULT_FALLBACK_AQI}
+              band={aqData?.aqi.band || DEFAULT_FALLBACK_BAND}
+              members={profile.members}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
-      <Suspense fallback={null}>
-        {isProfileModalOpen && (
-          <ProfileFormModal
-            isOpen={isProfileModalOpen}
-            onClose={() => setIsProfileModalOpen(false)}
-            profile={profile}
-            onSave={handleSaveProfile}
-          />
-        )}
-      </Suspense>
+      <ErrorBoundary fallbackTitle="Unable to load profile editor.">
+        <Suspense fallback={null}>
+          {isProfileModalOpen && (
+            <ProfileFormModal
+              isOpen={isProfileModalOpen}
+              onClose={() => setIsProfileModalOpen(false)}
+              profile={profile}
+              onSave={handleSaveProfile}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
     </div>
   );
 }
+
 export default App;

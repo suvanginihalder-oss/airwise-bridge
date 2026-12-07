@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
+import { z } from "zod";
 import {
   callGeminiJson,
   generateDeterministicPlanFallback,
@@ -10,45 +10,47 @@ import {
   type AirReading,
 } from "../src/lib/ai/planPrompt.js";
 import { calculateCommuteSwap } from "../src/lib/emissions.js";
-import { checkRateLimit, getCached, setCached } from "../src/lib/rateLimit.js";
-import { getClientIp } from "../src/lib/clientIp.js";
+import { getCached, setCached } from "../src/lib/rateLimit.js";
 import {
   HouseholdProfileSchema,
   PersonalizedPlanSchema,
 } from "../src/types/index.js";
 import type { HouseholdProfile, PersonalizedPlan } from "../src/types/index.js";
+import { applyPostCorsAndGuards, hashCacheKey } from "./_lib/routeHelpers.js";
 
-const CACHE_TTL_MS = 30 * 60 * 1000;
+const PLAN_RATE_LIMIT = 10;
+const RATE_WINDOW_MS = 60_000;
+const PLAN_CACHE_TTL_MS = 30 * 60 * 1000;
+const AQI_BUCKET_SIZE = 25;
 
-function readReading(body: Record<string, unknown>): AirReading {
-  const { aqi, band, pm25 } = body;
-  const known =
-    typeof aqi === "number" &&
-    Number.isFinite(aqi) &&
-    aqi >= 0 &&
-    aqi <= 500 &&
-    typeof band === "string" &&
-    band.length > 0 &&
-    band.length <= 20 &&
-    typeof pm25 === "number" &&
-    Number.isFinite(pm25) &&
-    pm25 >= 0 &&
-    pm25 <= 2000;
+const DEFAULT_AIR_READING: AirReading = {
+  known: false,
+  aqi: 250,
+  band: "Poor",
+  pm25: 120,
+};
 
-  if (!known) {
-    return { known: false, aqi: 250, band: "Poor", pm25: 120 };
+const GeneratePlanEnvelopeSchema = z.object({
+  profile: HouseholdProfileSchema,
+});
+
+const AirReadingFieldsSchema = z.object({
+  aqi: z.number().finite().min(0).max(500),
+  band: z.string().min(1).max(20),
+  pm25: z.number().finite().min(0).max(2000),
+});
+
+function parseAirReading(body: unknown): AirReading {
+  const parsed = AirReadingFieldsSchema.safeParse(body);
+  if (!parsed.success) {
+    return DEFAULT_AIR_READING;
   }
-  return { known: true, aqi, band, pm25 };
-}
-
-function buildCacheKey(profile: HouseholdProfile, reading: AirReading): string {
-  const fingerprint = JSON.stringify({
-    profile,
-    known: reading.known,
-    band: reading.band,
-    aqiStep: Math.round(reading.aqi / 25),
-  });
-  return `plan_${createHash("sha256").update(fingerprint).digest("hex")}`;
+  return {
+    known: true,
+    aqi: parsed.data.aqi,
+    band: parsed.data.band,
+    pm25: parsed.data.pm25,
+  };
 }
 
 function sendFallback(
@@ -69,43 +71,40 @@ function sendFallback(
   return res.status(200).json(fallback);
 }
 
+/**
+ * Vercel Serverless Route: POST /api/generate-plan
+ * Validates household profile and air reading, returns a cached or Gemini-generated
+ * routine, and falls back to deterministic rules when AI is unavailable.
+ */
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader(
-    "Access-Control-Expose-Headers",
-    "X-AirWise-Source, X-AirWise-Fallback-Reason",
-  );
+  const proceed = applyPostCorsAndGuards(req, res, {
+    rateLimitPrefix: "plan",
+    maxRequests: PLAN_RATE_LIMIT,
+    windowMs: RATE_WINDOW_MS,
+    rateLimitError:
+      "Plan generation rate limit reached. Please wait 60 seconds.",
+    exposeHeaders: ["X-AirWise-Source", "X-AirWise-Fallback-Reason"],
+  });
+  if (!proceed) return;
 
-  if (req.method === "OPTIONS") {
-    return res.status(200).end();
-  }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  const { allowed } = checkRateLimit(getClientIp(req), 10, 60000);
-  if (!allowed) {
-    return res.status(429).json({
-      error: "Plan generation rate limit reached. Please wait 60 seconds.",
+  const envelope = GeneratePlanEnvelopeSchema.safeParse(req.body);
+  if (!envelope.success) {
+    return res.status(400).json({
+      error: "Invalid request payload.",
+      details: envelope.error.flatten().fieldErrors,
     });
   }
 
-  let profile: HouseholdProfile;
-  let reading: AirReading;
+  const { profile } = envelope.data;
+  const reading = parseAirReading(req.body);
 
-  try {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    profile = HouseholdProfileSchema.parse(body.profile);
-    reading = readReading(body);
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "Invalid request payload";
-    return res.status(400).json({ error: msg });
-  }
+  const cacheKey = hashCacheKey("plan", {
+    profile,
+    known: reading.known,
+    band: reading.band,
+    aqiStep: Math.round(reading.aqi / AQI_BUCKET_SIZE),
+  });
 
-  const cacheKey = buildCacheKey(profile, reading);
   const cached = getCached<PersonalizedPlan>(cacheKey);
   if (cached) {
     res.setHeader("X-AirWise-Source", "live-ai");
@@ -142,7 +141,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       monthlyCo2SavedKg: commuteImpact.monthlyCo2SavingsKg,
     };
 
-    setCached(cacheKey, data, CACHE_TTL_MS);
+    setCached(cacheKey, data, PLAN_CACHE_TTL_MS);
     res.setHeader("X-AirWise-Source", "live-ai");
     return res.status(200).json(data);
   } catch (error: unknown) {

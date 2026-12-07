@@ -2,8 +2,14 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { MessyBridgeInputSchema } from "../src/schemas/bridge.js";
 import { redactPii, validateUploadMagicBytes } from "../src/lib/security.js";
 import { parseMessyInputWithGemini } from "../src/lib/ai/bridgeParser.js";
-import { checkRateLimit, getCached, setCached } from "../src/lib/rateLimit.js";
-import { getClientIp } from "../src/lib/clientIp.js";
+import { getCached, setCached } from "../src/lib/rateLimit.js";
+import { applyPostCorsAndGuards, hashCacheKey } from "./_lib/routeHelpers.js";
+
+const BRIDGE_RATE_LIMIT = 20;
+const RATE_WINDOW_MS = 60_000;
+const BRIDGE_CACHE_TTL_MS = 15 * 60 * 1000;
+
+type BridgeParseResult = Awaited<ReturnType<typeof parseMessyInputWithGemini>>;
 
 /**
  * Vercel Serverless Route: POST /api/bridge-parse
@@ -12,24 +18,14 @@ import { getClientIp } from "../src/lib/clientIp.js";
  * with deterministic fallback.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-
-  if (req.method === "OPTIONS") {
-    return res.status(200).end();
-  }
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Method not allowed" });
-  }
-
-  const clientIp = getClientIp(req);
-  const { allowed } = checkRateLimit(`bridge_${clientIp}`, 20, 60_000);
-  if (!allowed) {
-    return res.status(429).json({
-      error: "Rate limit exceeded. Please wait a minute before parsing again.",
-    });
-  }
+  const proceed = applyPostCorsAndGuards(req, res, {
+    rateLimitPrefix: "bridge",
+    maxRequests: BRIDGE_RATE_LIMIT,
+    windowMs: RATE_WINDOW_MS,
+    rateLimitError:
+      "Rate limit exceeded. Please wait a minute before parsing again.",
+  });
+  if (!proceed) return;
 
   const parsedInput = MessyBridgeInputSchema.safeParse(req.body);
   if (!parsedInput.success) {
@@ -39,7 +35,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   }
 
-  const { rawText, voiceTranscript, mediaBase64, mediaMimeType } = parsedInput.data;
+  const { rawText, voiceTranscript, mediaBase64, mediaMimeType } =
+    parsedInput.data;
+
   if (!rawText.trim() && !voiceTranscript.trim() && !mediaBase64) {
     return res.status(400).json({
       error: "Please provide text, voice transcript, or a photo/audio file.",
@@ -48,34 +46,51 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (mediaBase64) {
     if (!mediaMimeType) {
-      return res.status(400).json({ error: "mediaMimeType is required when uploading media." });
+      return res.status(400).json({
+        error: "mediaMimeType is required when uploading media.",
+      });
     }
     const validation = validateUploadMagicBytes(mediaBase64, mediaMimeType);
     if (!validation.valid) {
       console.warn(
-        `Rejected upload from ${clientIp}: ${redactPii(validation.reason ?? "invalid file")}`,
+        `Rejected media upload: ${redactPii(validation.reason ?? "invalid file")}`,
       );
-      return res.status(400).json({ error: validation.reason ?? "Invalid media upload." });
+      return res.status(400).json({
+        error: validation.reason ?? "Invalid media upload.",
+      });
     }
   }
 
-  const cacheKey = `bridge_${rawText.slice(0, 120)}_${voiceTranscript.slice(0, 120)}_${mediaMimeType ?? "none"}`;
-  const cached = getCached<{ signals: unknown; usedAi: boolean; modelUsed?: string }>(cacheKey);
-  if (cached && !mediaBase64) {
-    return res.status(200).json(cached);
+  const cacheKey = mediaBase64
+    ? null
+    : hashCacheKey("bridge", { rawText, voiceTranscript });
+
+  if (cacheKey) {
+    const cached = getCached<BridgeParseResult>(cacheKey);
+    if (cached) {
+      return res.status(200).json(cached);
+    }
   }
 
-  const result = await parseMessyInputWithGemini({
-    rawText,
-    voiceTranscript,
-    mediaBase64,
-    mediaMimeType,
-  });
+  try {
+    const result = await parseMessyInputWithGemini({
+      rawText,
+      voiceTranscript,
+      mediaBase64,
+      mediaMimeType,
+    });
 
-  if (!mediaBase64) {
-    setCached(cacheKey, result, 15 * 60 * 1000);
+    if (cacheKey) {
+      setCached(cacheKey, result, BRIDGE_CACHE_TTL_MS);
+    }
+
+    return res.status(200).json(result);
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error ? error.message : "Unexpected parse error";
+    console.warn(`Bridge parse failed: ${redactPii(message.slice(0, 200))}`);
+    return res.status(500).json({
+      error: "Failed to parse bridge input.",
+    });
   }
-
-  return res.status(200).json(result);
 }
-
