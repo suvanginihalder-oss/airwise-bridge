@@ -1,6 +1,42 @@
 import type { AirQualityData } from "../types/index.js";
 import type { CivicReportDraft, ParsedBridgeSignals } from "../schemas/bridge.js";
 
+type ReportablePollutionSource =
+  | "open_waste_burning"
+  | "construction_dust"
+  | "industrial_smoke";
+
+interface CategoryMetadata {
+  titlePrefix: string;
+  authority: string;
+  sourceDesc: string;
+}
+
+const CRITICAL_AQI_THRESHOLD = 301;
+const HIGH_AQI_THRESHOLD = 201;
+
+const CATEGORY_METADATA: Record<ReportablePollutionSource, CategoryMetadata> = {
+  open_waste_burning: {
+    titlePrefix: "Open Waste / Biomass Burning Report",
+    authority: "Municipal Corporation / CPCB Sameer & Green Delhi App",
+    sourceDesc: "Open garbage or biomass burning releasing thick smoke",
+  },
+  construction_dust: {
+    titlePrefix: "Uncovered Construction Dust Violation",
+    authority: "Municipal Building Cell / State Pollution Control Board",
+    sourceDesc: "Uncovered construction/demolition material or dust dispersion",
+  },
+  industrial_smoke: {
+    titlePrefix: "Industrial Smoke Emission Report",
+    authority: "State Pollution Control Board (SPCB) / CAQM Flying Squad",
+    sourceDesc: "Visible dark industrial stack or unregulated fuel emission",
+  },
+};
+
+function isReportableSource(src: string): src is ReportablePollutionSource {
+  return src in CATEGORY_METADATA;
+}
+
 /**
  * Generates an editable, human-reviewed Municipal / Green-App pollution report packet
  * when messy text or photo signals indicate open waste burning, uncovered construction dust,
@@ -11,43 +47,23 @@ export function buildCivicReportDraft(
   aq: AirQualityData,
 ): CivicReportDraft | null {
   const src = signals.visualPollutionSource;
-  if (
-    src !== "open_waste_burning" &&
-    src !== "construction_dust" &&
-    src !== "industrial_smoke"
-  ) {
+  if (!isReportableSource(src)) {
     return null;
   }
 
-  const categoryLabels: Record<
-    "open_waste_burning" | "construction_dust" | "industrial_smoke",
-    { title: string; authority: string; sourceDesc: string }
-  > = {
-    open_waste_burning: {
-      title: `Open Waste / Biomass Burning Report — ${aq.city}`,
-      authority: "Municipal Corporation / CPCB Sameer & Green Delhi App",
-      sourceDesc: "Open garbage or biomass burning releasing thick smoke",
-    },
-    construction_dust: {
-      title: `Uncovered Construction Dust Violation — ${aq.city}`,
-      authority: "Municipal Building Cell / State Pollution Control Board",
-      sourceDesc: "Uncovered construction/demolition material or dust dispersion",
-    },
-    industrial_smoke: {
-      title: `Industrial Smoke Emission Report — ${aq.city}`,
-      authority: "State Pollution Control Board (SPCB) / CAQM Flying Squad",
-      sourceDesc: "Visible dark industrial stack or unregulated fuel emission",
-    },
-  };
-
-  const meta = categoryLabels[src];
+  const meta = CATEGORY_METADATA[src];
+  const title = `${meta.titlePrefix} — ${aq.city}`;
   const severity =
-    aq.aqi.aqi >= 301 ? "Critical" : aq.aqi.aqi >= 201 ? "High" : "Moderate";
+    aq.aqi.aqi >= CRITICAL_AQI_THRESHOLD
+      ? "Critical"
+      : aq.aqi.aqi >= HIGH_AQI_THRESHOLD
+        ? "High"
+        : "Moderate";
 
   const aqiContext = `Current ${aq.city} CPCB AQI: ${aq.aqi.aqi} (${aq.aqi.band}), PM2.5: ${aq.current.pm2_5} µg/m³ (Open-Meteo CAMS ~${aq.gridResolutionKm} km model estimate).`;
 
   const bodyText = [
-    `Subject: ${meta.title}`,
+    `Subject: ${title}`,
     `To: ${meta.authority}`,
     ``,
     `Location / City: ${aq.city} (approx. ${aq.latitude.toFixed(2)}, ${aq.longitude.toFixed(2)})`,
@@ -60,7 +76,7 @@ export function buildCivicReportDraft(
   ].join("\n");
 
   return {
-    title: meta.title,
+    title,
     category: src,
     city: aq.city,
     severity,
@@ -71,4 +87,3 @@ export function buildCivicReportDraft(
     requiresHumanReview: true,
   };
 }
-

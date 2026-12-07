@@ -15,6 +15,11 @@ interface ProfileFormModalProps {
   onSave: (updated: HouseholdProfile) => void;
 }
 
+interface SelectOption<T extends string> {
+  value: T;
+  label: string;
+}
+
 const MEMBER_OPTIONS: { id: HouseholdMember; label: string; desc: string }[] = [
   {
     id: "children",
@@ -48,6 +53,73 @@ const MEMBER_OPTIONS: { id: HouseholdMember; label: string; desc: string }[] = [
   },
 ];
 
+const COMMUTE_OPTIONS: SelectOption<CommuteMode>[] = [
+  { value: "car_petrol_diesel", label: "Petrol / Diesel Car" },
+  { value: "motorcycle_scooter", label: "Motorcycle / Scooter" },
+  { value: "electric_vehicle", label: "Electric Vehicle (EV)" },
+  { value: "bus", label: "Municipal Bus" },
+  { value: "metro_train", label: "Metro / Local Train" },
+  { value: "bicycle", label: "Bicycle" },
+  { value: "walk", label: "Walking" },
+  { value: "work_from_home", label: "Work From Home" },
+];
+
+const HOME_TYPE_OPTIONS: SelectOption<HomeType>[] = [
+  { value: "high_rise_apartment", label: "High-Rise Apartment (Floor 5+)" },
+  { value: "low_rise_apartment", label: "Low-Rise Apartment (Ground - 4)" },
+  { value: "independent_house", label: "Independent House / Villa" },
+  { value: "slum_or_dense_cluster", label: "Dense Urban Settlement" },
+];
+
+const COOKING_FUEL_OPTIONS: SelectOption<CookingFuel>[] = [
+  { value: "piped_gas_lpg", label: "Piped Natural Gas (PNG) / LPG" },
+  { value: "induction_electric", label: "Induction / Electric Stove" },
+  { value: "wood_biomass_coal", label: "Wood / Biomass / Coal" },
+];
+
+const FIELD_INPUT_CLASS =
+  "w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none";
+
+function SelectField<T extends string>({
+  id,
+  label,
+  icon,
+  value,
+  options,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  icon?: React.ReactNode;
+  value: T;
+  options: ReadonlyArray<SelectOption<T>>;
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div>
+      <label
+        htmlFor={id}
+        className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1 flex items-center gap-1"
+      >
+        {icon}
+        <span>{label}</span>
+      </label>
+      <select
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value as T)}
+        className={FIELD_INPUT_CLASS}
+      >
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
 export const ProfileFormModal: React.FC<ProfileFormModalProps> = ({
   isOpen,
   onClose,
@@ -78,11 +150,11 @@ export const ProfileFormModal: React.FC<ProfileFormModalProps> = ({
 
   if (!isOpen) return null;
 
-  const toggleMember = (m: HouseholdMember) => {
-    const exists = formData.members.includes(m);
+  const toggleMember = (member: HouseholdMember) => {
+    const exists = formData.members.includes(member);
     const updated = exists
-      ? formData.members.filter((x) => x !== m)
-      : [...formData.members, m];
+      ? formData.members.filter((m) => m !== member)
+      : [...formData.members, member];
     if (updated.length === 0) return;
     setFormData({ ...formData, members: updated });
   };
@@ -199,34 +271,15 @@ export const ProfileFormModal: React.FC<ProfileFormModalProps> = ({
           </fieldset>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label
-                htmlFor="commute-mode-select"
-                className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1"
-              >
-                Primary Commute Mode
-              </label>
-              <select
-                id="commute-mode-select"
-                value={formData.commuteMode}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    commuteMode: e.target.value as CommuteMode,
-                  })
-                }
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-              >
-                <option value="car_petrol_diesel">Petrol / Diesel Car</option>
-                <option value="motorcycle_scooter">Motorcycle / Scooter</option>
-                <option value="electric_vehicle">Electric Vehicle (EV)</option>
-                <option value="bus">Municipal Bus</option>
-                <option value="metro_train">Metro / Local Train</option>
-                <option value="bicycle">Bicycle</option>
-                <option value="walk">Walking</option>
-                <option value="work_from_home">Work From Home</option>
-              </select>
-            </div>
+            <SelectField
+              id="commute-mode-select"
+              label="Primary Commute Mode"
+              value={formData.commuteMode}
+              options={COMMUTE_OPTIONS}
+              onChange={(commuteMode) =>
+                setFormData({ ...formData, commuteMode })
+              }
+            />
 
             <div>
               <label
@@ -248,73 +301,35 @@ export const ProfileFormModal: React.FC<ProfileFormModalProps> = ({
                   );
                   setFormData({ ...formData, commuteDistanceKm: val });
                 }}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                className={FIELD_INPUT_CLASS}
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label
-                htmlFor="home-type-select"
-                className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1 flex items-center gap-1"
-              >
-                <Home className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />{" "}
-                Home Type
-              </label>
-              <select
-                id="home-type-select"
-                value={formData.homeType}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    homeType: e.target.value as HomeType,
-                  })
-                }
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-              >
-                <option value="high_rise_apartment">
-                  High-Rise Apartment (Floor 5+)
-                </option>
-                <option value="low_rise_apartment">
-                  Low-Rise Apartment (Ground - 4)
-                </option>
-                <option value="independent_house">
-                  Independent House / Villa
-                </option>
-                <option value="slum_or_dense_cluster">
-                  Dense Urban Settlement
-                </option>
-              </select>
-            </div>
+            <SelectField
+              id="home-type-select"
+              label="Home Type"
+              icon={
+                <Home
+                  className="w-3.5 h-3.5 text-slate-500"
+                  aria-hidden="true"
+                />
+              }
+              value={formData.homeType}
+              options={HOME_TYPE_OPTIONS}
+              onChange={(homeType) => setFormData({ ...formData, homeType })}
+            />
 
-            <div>
-              <label
-                htmlFor="fuel-select"
-                className="block text-xs font-bold text-slate-700 uppercase tracking-wide mb-1"
-              >
-                Primary Cooking Fuel
-              </label>
-              <select
-                id="fuel-select"
-                value={formData.cookingFuel}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    cookingFuel: e.target.value as CookingFuel,
-                  })
-                }
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-              >
-                <option value="piped_gas_lpg">
-                  Piped Natural Gas (PNG) / LPG
-                </option>
-                <option value="induction_electric">
-                  Induction / Electric Stove
-                </option>
-                <option value="wood_biomass_coal">Wood / Biomass / Coal</option>
-              </select>
-            </div>
+            <SelectField
+              id="fuel-select"
+              label="Primary Cooking Fuel"
+              value={formData.cookingFuel}
+              options={COOKING_FUEL_OPTIONS}
+              onChange={(cookingFuel) =>
+                setFormData({ ...formData, cookingFuel })
+              }
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
@@ -355,7 +370,7 @@ export const ProfileFormModal: React.FC<ProfileFormModalProps> = ({
                   const val = Math.max(0, Number(e.target.value) || 0);
                   setFormData({ ...formData, monthlyBudgetInr: val });
                 }}
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                className={FIELD_INPUT_CLASS}
               />
             </div>
           </div>

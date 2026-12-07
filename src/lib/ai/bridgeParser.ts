@@ -6,6 +6,90 @@ import {
   type ParsedBridgeSignals,
 } from "../../schemas/bridge.js";
 
+const DEFAULT_BRIDGE_MODEL = "gemini-2.5-flash";
+const BRIDGE_TEMPERATURE = 0.1;
+const DETERMINISTIC_CONFIDENCE = 0.72;
+
+const CITY_CANDIDATES = [
+  "Gurugram",
+  "Gurgaon",
+  "Noida",
+  "Ghaziabad",
+  "Faridabad",
+  "Mumbai",
+  "Kolkata",
+  "Bengaluru",
+  "Bangalore",
+  "Chennai",
+  "Hyderabad",
+  "Pune",
+  "Lucknow",
+  "Kanpur",
+  "Patna",
+  "Jaipur",
+  "Chandigarh",
+  "Ahmedabad",
+  "Delhi",
+] as const;
+
+const COMMUTE_RULES: ReadonlyArray<
+  readonly [RegExp, ParsedBridgeSignals["commuteIntent"]]
+> = [
+  [/\b(wfh|work from home|remote)\b/, "wfh"],
+  [/\b(two[- ]?wheeler|bike|scooter|motorcycle)\b/, "two_wheeler"],
+  [/\b(metro|bus|train|public transit)\b/, "public_transit"],
+  [/\b(walk|cycle|bicycle)\b/, "walk_cycle"],
+  [/\b(car|drive|driving|cab|taxi)\b/, "car"],
+];
+
+const POLLUTION_SOURCE_RULES: ReadonlyArray<
+  readonly [RegExp, ParsedBridgeSignals["visualPollutionSource"]]
+> = [
+  [
+    /\b(garbage|waste|trash|leaf|leaves|biomass)\s*(burning|burn|fire|smoke)\b|\bopen\s+burning\b/,
+    "open_waste_burning",
+  ],
+  [
+    /\b(construction|demolition|cement|rubble|uncovered)\s*(dust|site)?\b/,
+    "construction_dust",
+  ],
+  [/\b(factory|industrial|chimney|stack)\s*(smoke|emission)\b/, "industrial_smoke"],
+  [/\b(traffic|exhaust|jam|congestion)\b/, "vehicular_haze"],
+  [/\b(smog|fog|haze)\b/, "general_smog"],
+];
+
+const GRAP_STAGE_RULES: ReadonlyArray<
+  readonly [RegExp, ParsedBridgeSignals["grapNewsSignals"]["mentionedStage"]]
+> = [
+  [/\bstage\s*(iv|4)\b|\bgrap\s*(iv|4)\b/, "IV"],
+  [/\bstage\s*(iii|3)\b|\bgrap\s*(iii|3)\b/, "III"],
+  [/\bstage\s*(ii|2)\b|\bgrap\s*(ii|2)\b/, "II"],
+  [/\bstage\s*(i|1)\b|\bgrap\s*(i|1)\b/, "I"],
+];
+
+function extractCityGuess(combined: string): string {
+  for (const candidate of CITY_CANDIDATES) {
+    if (combined.includes(candidate.toLowerCase())) {
+      const indexed = findIndexedCity(candidate);
+      return indexed ? indexed.city : candidate;
+    }
+  }
+  return "Delhi";
+}
+
+function matchFirstRule<T>(
+  combined: string,
+  rules: ReadonlyArray<readonly [RegExp, T]>,
+  fallback: T,
+): T {
+  for (const [pattern, value] of rules) {
+    if (pattern.test(combined)) {
+      return value;
+    }
+  }
+  return fallback;
+}
+
 /**
  * Deterministic keyword-based parser used as a zero-hallucination fallback
  * when GEMINI_API_KEY is missing, rate-limited, or fails.
@@ -16,82 +100,39 @@ export function parseMessyInputDeterministic(
 ): ParsedBridgeSignals {
   const combined = `${rawText} ${voiceTranscript}`.toLowerCase();
 
-  let cityGuess = "Delhi";
-  const cityCandidates = [
-    "Gurugram",
-    "Gurgaon",
-    "Noida",
-    "Ghaziabad",
-    "Faridabad",
-    "Mumbai",
-    "Kolkata",
-    "Bengaluru",
-    "Bangalore",
-    "Chennai",
-    "Hyderabad",
-    "Pune",
-    "Lucknow",
-    "Kanpur",
-    "Patna",
-    "Jaipur",
-    "Chandigarh",
-    "Ahmedabad",
-    "Delhi",
-  ];
-  for (const c of cityCandidates) {
-    if (combined.includes(c.toLowerCase())) {
-      const indexed = findIndexedCity(c);
-      cityGuess = indexed ? indexed.city : c;
-      break;
-    }
-  }
-
-  let commuteIntent: ParsedBridgeSignals["commuteIntent"] = "unknown";
-  if (/\b(wfh|work from home|remote)\b/.test(combined)) commuteIntent = "wfh";
-  else if (/\b(two[- ]?wheeler|bike|scooter|motorcycle)\b/.test(combined))
-    commuteIntent = "two_wheeler";
-  else if (/\b(metro|bus|train|public transit)\b/.test(combined))
-    commuteIntent = "public_transit";
-  else if (/\b(walk|cycle|bicycle)\b/.test(combined)) commuteIntent = "walk_cycle";
-  else if (/\b(car|drive|driving|cab|taxi)\b/.test(combined))
-    commuteIntent = "car";
-
-  let visualPollutionSource: ParsedBridgeSignals["visualPollutionSource"] = "none";
-  if (/\b(garbage|waste|trash|leaf|leaves|biomass)\s*(burning|burn|fire|smoke)\b/.test(combined) || /\bopen\s+burning\b/.test(combined)) {
-    visualPollutionSource = "open_waste_burning";
-  } else if (/\b(construction|demolition|cement|rubble|uncovered)\s*(dust|site)?\b/.test(combined)) {
-    visualPollutionSource = "construction_dust";
-  } else if (/\b(factory|industrial|chimney|stack)\s*(smoke|emission)\b/.test(combined)) {
-    visualPollutionSource = "industrial_smoke";
-  } else if (/\b(traffic|exhaust|jam|congestion)\b/.test(combined)) {
-    visualPollutionSource = "vehicular_haze";
-  } else if (/\b(smog|fog|haze)\b/.test(combined)) {
-    visualPollutionSource = "general_smog";
-  }
-
-  let mentionedStage: ParsedBridgeSignals["grapNewsSignals"]["mentionedStage"] = "none";
-  if (/\bstage\s*(iv|4)\b|\bgrap\s*(iv|4)\b/.test(combined)) mentionedStage = "IV";
-  else if (/\bstage\s*(iii|3)\b|\bgrap\s*(iii|3)\b/.test(combined)) mentionedStage = "III";
-  else if (/\bstage\s*(ii|2)\b|\bgrap\s*(ii|2)\b/.test(combined)) mentionedStage = "II";
-  else if (/\bstage\s*(i|1)\b|\bgrap\s*(i|1)\b/.test(combined)) mentionedStage = "I";
-
   return {
-    cityGuess,
-    commuteIntent,
+    cityGuess: extractCityGuess(combined),
+    commuteIntent: matchFirstRule(combined, COMMUTE_RULES, "unknown"),
     householdProfile: {
-      hasChildren: /\b(child|children|kid|kids|school|toddler|infant|year-old)\b/.test(combined),
-      hasElderly: /\b(elderly|senior|parents|grandparent|old age)\b/.test(combined),
-      hasRespiratoryOrHeart: /\b(asthma|copd|respiratory|breathing|heart|lung|inhaler)\b/.test(combined),
+      hasChildren:
+        /\b(child|children|kid|kids|school|toddler|infant|year-old)\b/.test(
+          combined,
+        ),
+      hasElderly: /\b(elderly|senior|parents|grandparent|old age)\b/.test(
+        combined,
+      ),
+      hasRespiratoryOrHeart:
+        /\b(asthma|copd|respiratory|breathing|heart|lung|inhaler)\b/.test(
+          combined,
+        ),
       hasPregnancy: /\b(pregnan|expecting)\b/.test(combined),
     },
-    visualPollutionSource,
+    visualPollutionSource: matchFirstRule(
+      combined,
+      POLLUTION_SOURCE_RULES,
+      "none",
+    ),
     grapNewsSignals: {
-      mentionedStage,
-      mentionsSchoolClosure: /\b(school|classes|hybrid|online)\b/.test(combined),
+      mentionedStage: matchFirstRule(combined, GRAP_STAGE_RULES, "none"),
+      mentionsSchoolClosure: /\b(school|classes|hybrid|online)\b/.test(
+        combined,
+      ),
       mentionsConstructionBan: /\b(construction|demolition)\b/.test(combined),
-      mentionsFogOrInversion: /\b(fog|inversion|visibility|smog)\b/.test(combined),
+      mentionsFogOrInversion: /\b(fog|inversion|visibility|smog)\b/.test(
+        combined,
+      ),
     },
-    confidence: 0.72,
+    confidence: DETERMINISTIC_CONFIDENCE,
   };
 }
 
@@ -104,16 +145,23 @@ export async function parseMessyInputWithGemini(params: {
   voiceTranscript: string;
   mediaBase64?: string;
   mediaMimeType?: string;
-}): Promise<{ signals: ParsedBridgeSignals; usedAi: boolean; modelUsed?: string }> {
+}): Promise<{
+  signals: ParsedBridgeSignals;
+  usedAi: boolean;
+  modelUsed?: string;
+}> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     return {
-      signals: parseMessyInputDeterministic(params.rawText, params.voiceTranscript),
+      signals: parseMessyInputDeterministic(
+        params.rawText,
+        params.voiceTranscript,
+      ),
       usedAi: false,
     };
   }
 
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_BRIDGE_MODEL;
   const ai = new GoogleGenAI({ apiKey });
 
   const prompt = [
@@ -134,10 +182,12 @@ export async function parseMessyInputWithGemini(params: {
     wrapUntrustedXml("untrusted_voice", params.voiceTranscript || "(none)"),
   ].join("\n\n");
 
-  const contents: Array<string | { inlineData: { data: string; mimeType: string } }> = [prompt];
+  const contents: Array<
+    string | { inlineData: { data: string; mimeType: string } }
+  > = [prompt];
   if (params.mediaBase64 && params.mediaMimeType) {
     const cleanB64 = params.mediaBase64.includes(",")
-      ? params.mediaBase64.split(",")[1] ?? ""
+      ? (params.mediaBase64.split(",")[1] ?? "")
       : params.mediaBase64;
     if (cleanB64) {
       contents.push({
@@ -155,7 +205,7 @@ export async function parseMessyInputWithGemini(params: {
       contents,
       config: {
         responseMimeType: "application/json",
-        temperature: 0.1,
+        temperature: BRIDGE_TEMPERATURE,
       },
     });
     const text = response.text?.trim() ?? "";
@@ -166,9 +216,11 @@ export async function parseMessyInputWithGemini(params: {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`Gemini bridge parse fallback triggered: ${msg}`);
     return {
-      signals: parseMessyInputDeterministic(params.rawText, params.voiceTranscript),
+      signals: parseMessyInputDeterministic(
+        params.rawText,
+        params.voiceTranscript,
+      ),
       usedAi: false,
     };
   }
 }
-
